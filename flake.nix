@@ -17,11 +17,6 @@
     # in the same commit. `cargo xtask spec versions` reports drift
     # between this pin and the floating `nixpkgs` as advisory output.
     nixpkgs-reference.url = "github:nixos/nixpkgs/88ae3822eb8aec31f12a4a1895cb064413511177";
-
-    rust-overlay = {
-      url = "github:oxalica/rust-overlay";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
   };
 
   outputs =
@@ -30,12 +25,21 @@
       precommit,
       nixpkgs,
       nixpkgs-reference,
-      rust-overlay,
       ...
     }:
     let
       inherit (nixpkgs) lib;
       systems = precommit.lib.supportedSystems;
+
+      pkgsFor =
+        system:
+        import nixpkgs {
+          inherit system;
+          overlays = [ precommit.overlays.rust ];
+        };
+
+      # The one Rust toolchain: package build, dev shell and lint hooks.
+      rustToolchainFor = system: (pkgsFor system).rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
     in
     {
       ##########################################################################
@@ -51,14 +55,11 @@
       packages = lib.genAttrs systems (
         system:
         let
-          pkgs = import nixpkgs {
-            inherit system;
-            overlays = [ rust-overlay.overlays.default ];
-          };
+          pkgs = pkgsFor system;
 
           referencePkgs = import nixpkgs-reference { inherit system; };
 
-          rustToolchain = pkgs.rust-bin.stable.latest.default;
+          rustToolchain = rustToolchainFor system;
 
           rustPlatform = pkgs.makeRustPlatform {
             cargo = rustToolchain;
@@ -115,6 +116,7 @@
               inherit system;
               src = ./.;
               check_rust = true;
+              rustToolchain = rustToolchainFor system;
               enableXtask = true;
               rust_options = {
                 xtaskCheck = "pc";
@@ -136,18 +138,12 @@
 
           value =
             let
-              pkgs = import nixpkgs { inherit system; };
+              pkgs = pkgsFor system;
               referencePkgs = import nixpkgs-reference { inherit system; };
 
-              # `rust-bin` only exists once the rust-overlay is applied.
-              # The default shell takes its toolchain from mkCheck, so it
-              # does not need this; the nightly shell below does.
-              rustPkgs = import nixpkgs {
-                inherit system;
-                overlays = [ rust-overlay.overlays.default ];
-              };
+              rustToolchain = rustToolchainFor system;
 
-              nightlyToolchain = rustPkgs.rust-bin.nightly.latest.default.override {
+              nightlyToolchain = pkgs.rust-bin.nightly.latest.default.override {
                 extensions = [
                   "clippy"
                   "rustfmt"
@@ -155,8 +151,6 @@
               };
 
               chk = self.checks.${system}."pre-commit-check";
-
-              corePkgs = chk.enabledPackages or [ ];
 
               extraRustTools = [
                 pkgs.cargo-deny
@@ -173,29 +167,10 @@
                 (pkgs.cargo-llvm-cov.overrideAttrs { doCheck = false; })
                 pkgs.perf
               ];
-
-              # Extra dev packages provided by mkCheck (includes the rust
-              # toolchain).
-              extraDev = chk.passthru.devPackages or [ ];
             in
             {
               default = pkgs.mkShell {
-                # ORDER IS SIGNIFICANT. `extraDev` carries the mkCheck rust
-                # toolchain (rustc + cargo + clippy + rustfmt from a single
-                # release), while `corePkgs` carries git-hooks.nix's own
-                # standalone `cargo` / `clippy` / `rustfmt` derivations, which
-                # can come from a different rustc release. Two toolchains end
-                # up on PATH and earlier entries win, so `extraDev` MUST come
-                # first — otherwise `cargo clippy` runs a `clippy-driver` built
-                # by a different rustc than the `rustc` that compiled the
-                # dependency rlibs and every workspace crate fails with
-                # E0514 "found crate ... compiled by an incompatible version
-                # of rustc".
-                #
-                # `extraDev` must also stay a flat splice rather than an
-                # element of `extraRustTools`: nesting a list inside
-                # `buildInputs` is deprecated as of Nixpkgs 26.05.
-                buildInputs = extraDev ++ corePkgs ++ extraRustTools;
+                buildInputs = [ rustToolchain ] ++ chk.enabledPackages ++ extraRustTools;
 
                 # PLAN_05 §4.5 — expose the pinned reference toolchain
                 # to the spec harness via env vars. The harness reads
@@ -226,14 +201,14 @@
               # this shell. That gap let a single new lint hold twelve
               # dependency PRs red.
               #
-              # This shell deliberately OMITS `extraDev` and `corePkgs`.
-              # Those carry the stable rustc/cargo/clippy and the
-              # pre-commit tooling; putting them alongside the nightly
-              # toolchain would put two toolchains on PATH and trip the
-              # E0514 failure documented on the default shell above.
-              # Consequence: this shell has no pre-commit hooks and no
-              # cargo-deny/llvm-cov. Commit from the default shell; use
-              # this one only to run `cargo xtask check` on nightly.
+              # This shell deliberately OMITS `rustToolchain` and
+              # `chk.enabledPackages`: putting the stable toolchain on PATH
+              # alongside the nightly one risks `cargo clippy` running a
+              # `clippy-driver` built by a different rustc than the one that
+              # compiled the dependency rlibs (E0514). Consequence: this
+              # shell has no pre-commit hooks and no cargo-deny/llvm-cov.
+              # Commit from the default shell; use this one only to run
+              # `cargo xtask check` on nightly.
               #
               # CARGO_TARGET_DIR is separate so swapping between shells
               # does not invalidate the stable build cache every time.
