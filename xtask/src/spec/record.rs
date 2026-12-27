@@ -220,11 +220,7 @@ fn write_or_remove_bytes(path: &Path, bytes: &[u8]) -> Result<SidecarAction> {
         }
     } else {
         let existed = path.exists();
-        let same = if existed {
-            fs::read(path).is_ok_and(|prior| prior == bytes)
-        } else {
-            false
-        };
+        let same = existed && fs::read(path).is_ok_and(|prior| prior == bytes);
         if same {
             Ok(SidecarAction::Unchanged)
         } else {
@@ -251,11 +247,7 @@ fn write_or_remove_exit(path: &Path, code: i32) -> Result<SidecarAction> {
     } else {
         let text = format!("{code}\n");
         let existed = path.exists();
-        let same = if existed {
-            fs::read_to_string(path).is_ok_and(|prior| prior == text)
-        } else {
-            false
-        };
+        let same = existed && fs::read_to_string(path).is_ok_and(|prior| prior == text);
         if same {
             Ok(SidecarAction::Unchanged)
         } else {
